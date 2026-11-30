@@ -1,19 +1,73 @@
-const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Methods":"GET,OPTIONS","Access-Control-Allow-Headers":"Content-Type"};
+const symbols = {
+  TQQQ: { yahoo: "TQQQ", adjusted: true },
+  SOXL: { yahoo: "SOXL", adjusted: true },
+  VIX: { yahoo: "^VIX", adjusted: false },
+} as const;
 
-type Point={time:number;price:number};
+const headers = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Cache-Control": "no-store",
+};
+const sessionDate = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York" });
+type Point = { time: number; price: number };
 
-export async function OPTIONS(){return new Response(null,{headers:cors})}
+export async function OPTIONS() {
+  return new Response(null, { headers });
+}
 
-export async function GET(){
-  try{
-    const period2=Math.floor(Date.now()/1000),response=await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/TQQQ?period1=1265864400&period2=${period2}&interval=1d&events=div%2Csplits`,{headers:{"User-Agent":"Mozilla/5.0"},next:{revalidate:60}});
-    if(!response.ok)throw Error("provider");
-    const payload=await response.json(),chart=payload.chart.result[0],quote=chart.indicators.quote[0],adjusted=chart.indicators.adjclose?.[0]?.adjclose||quote.close;
-    const series:Point[]=chart.timestamp.map((time:number,index:number)=>({time:time*1000,price:adjusted[index]??quote.close[index]})).filter((point:Point)=>Number.isFinite(point.price)&&point.price>0);
-    if(!series.length)throw Error("empty");
-    const latest=series.at(-1)!,ath=series.reduce((best:Point,point:Point)=>point.price>best.price?point:best,series[0]);
-    let high=series[0],maximum={value:0,peak:high,trough:high};
-    for(const point of series){if(point.price>high.price)high=point;const value=point.price/high.price-1;if(value<maximum.value)maximum={value,peak:high,trough:point}}
-    return Response.json({latest,ath,currentDrawdown:latest.price/ath.price-1,maximumDrawdown:maximum,series:series.slice(-180),updatedAt:new Date().toISOString(),source:"Yahoo Finance · daily adjusted close (delayed)"},{headers:{...cors,"Cache-Control":"no-store"}});
-  }catch{return Response.json({error:"TQQQ data temporarily unavailable"},{status:503,headers:cors})}
+export async function GET(request: Request) {
+  const symbol = new URL(request.url).searchParams.get("symbol")?.toUpperCase() ?? "TQQQ";
+  if (symbol !== "TQQQ" && symbol !== "SOXL" && symbol !== "VIX") {
+    return Response.json({ error: "Unsupported market symbol" }, { status: 400, headers });
+  }
+
+  try {
+    const { yahoo, adjusted } = symbols[symbol];
+    const response = await fetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahoo)}?range=max&interval=1d&events=div%2Csplits`,
+      { headers: { "User-Agent": "Mozilla/5.0" }, next: { revalidate: 30 } },
+    );
+    if (!response.ok) throw Error("Provider unavailable");
+    const { chart } = await response.json();
+    const result = chart.result[0];
+    const close = result.indicators.quote[0].close;
+    const adjustedClose = adjusted ? result.indicators.adjclose?.[0]?.adjclose ?? close : close;
+    const series: Point[] = result.timestamp
+      .map((time: number, index: number) => ({
+        time: time * 1000,
+        price: adjustedClose[index] ?? close[index],
+      }))
+      .filter((point: Point) => Number.isFinite(point.price) && point.price > 0);
+    const latest = series.at(-1);
+    if (!latest) throw Error("Empty history");
+
+    let ath = series[0];
+    let maximumDrawdown = { value: 0, peak: ath, trough: ath };
+    for (const point of series) {
+      if (point.price > ath.price) ath = point;
+      const value = point.price / ath.price - 1;
+      if (value < maximumDrawdown.value) maximumDrawdown = { value, peak: ath, trough: point };
+    }
+
+    const { regularMarketPrice, regularMarketTime } = result.meta;
+    const validQuote = Number.isFinite(regularMarketPrice) && regularMarketPrice > 0
+      && Number.isFinite(regularMarketTime) && regularMarketTime * 1000 >= latest.time;
+    const quote = validQuote
+      ? { price: regularMarketPrice as number, time: regularMarketTime * 1000 }
+      : null;
+    const priorSession = quote && sessionDate.format(quote.time) !== sessionDate.format(latest.time)
+      ? latest : series.at(-2);
+    const changePercent = priorSession ? (latest.price / priorSession.price - 1) * 100 : null;
+    const vixChange = priorSession && quote ? (quote.price / priorSession.price - 1) * 100 : changePercent;
+
+    return Response.json({
+      symbol, quote, latest, ath, currentDrawdown: latest.price / ath.price - 1,
+      maximumDrawdown, series: series.slice(-180), changePercent: vixChange,
+      updatedAt: new Date().toISOString(), source: "Yahoo Finance · provider delay may apply",
+    }, { headers });
+  } catch {
+    return Response.json({ error: `${symbol} data temporarily unavailable` }, { status: 503, headers });
+  }
 }
